@@ -47,10 +47,19 @@ class ExtractResult:
 
 
 def parse_visit_url(url: str) -> dict[str, str]:
+    page = urllib.parse.urlsplit(url.strip())
+    route, _, query = page.fragment.partition("?")
+    if (page.scheme == "https" and page.netloc == "mop-app.crb.cn"
+            and page.path.rstrip("/") == "/crm-external-access-web"
+            and route == "/crm-last-visit-detail"):
+        token = urllib.parse.parse_qs(query).get("id", [""])[0].replace(" ", "+")
+        if not token:
+            raise ValueError("新拜访链接缺少 id")
+        return dict(page_type="mop", id=token, appuser="", process_type="", visit_in_time="")
     match = VISIT_URL_PATTERN.search(url)
     if not match:
         raise ValueError(
-            "无法识别链接，请提供 visitDetail 或 workCirclevisit 格式的 CRM 链接"
+            "请提供 visitDetail、workCirclevisit 或 crm-last-visit-detail 链接"
         )
 
     params = urllib.parse.parse_qs(match.group("query"), keep_blank_values=True)
@@ -81,6 +90,8 @@ def _safe_name(name: str) -> str:
 def photoid_name_field(photoid: str) -> str:
     """提取 photoid 中日期路径后的字段，如 1023275022。"""
     path_parts = photoid.split("?", 1)[0].strip("/").split("/")
+    if path_parts[0] == "mop" and len(path_parts) >= 3:
+        return _safe_name(path_parts[1])
     for position, part in enumerate(path_parts[:-1]):
         if re.fullmatch(r"\d{8}", part):
             return _safe_name(path_parts[position + 1])
@@ -146,6 +157,29 @@ def _download(url: str, dest: Path, timeout: float = 60) -> tuple[int, str | Non
         time.sleep(min(0.75 * (2 ** (attempt - 1)), 4))
 
 
+def get_mop_detail(token: str) -> dict:
+    endpoint = "https://mop-app.crb.cn/api/lcd/app/v1/visit/detailById?"
+    try:
+        with urllib.request.urlopen(endpoint + urllib.parse.urlencode({"id": token}), timeout=30) as response:
+            data = json.load(response).get("data")
+    except (OSError, ValueError) as exc:
+        raise CrmApiError("无法读取新版拜访详情") from exc
+    if not data or not str(data.get("id") or "").isdigit():
+        raise CrmApiError("未获取到拜访记录，请检查分享链接是否有效")
+    field = _safe_name(str(data.get("terminalRecordCode") or "newterminal"))
+    photos = []
+    for item in data.get("imgList") or []:
+        url = item.get("authorizedImageUrl") or ""
+        image = urllib.parse.urlsplit(url)
+        if (image.scheme == "https"
+                and image.netloc == "sfa-prd-1259627966.cos.ap-chengdu.myqcloud.com"
+                and image.path.startswith("/TCOS-crm2-prod/")):
+            photos.append({"photoid": f"mop/{field}{image.path}", "download_url": url})
+    return dict(id=str(data["id"]), terminal_name=data.get("terminalRecordName"),
+                partner_name=data.get("createPerson"), visit_in_time=data.get("enterServerTime"),
+                photo_info=photos)
+
+
 def extract_images(
     url: str,
     output_root: str | Path = "output",
@@ -153,7 +187,11 @@ def extract_images(
     group_by_partner: bool = False,
 ) -> ExtractResult:
     parsed = parse_visit_url(url)
-    if parsed["page_type"] == "workcirclevisit":
+    is_mop = parsed["page_type"] == "mop"
+    if is_mop:
+        detail = get_mop_detail(parsed["id"])
+        parsed["id"] = detail["id"]
+    elif parsed["page_type"] == "workcirclevisit":
         detail = get_work_circle_detail(parsed["appuser"], parsed["id"])
     else:
         detail = get_visit_detail(
@@ -168,7 +206,7 @@ def extract_images(
     private_photos = [
         photo
         for photo in photo_info
-        if str(photo.get("photoid") or "").startswith("private")
+        if is_mop or str(photo.get("photoid") or "").startswith("private")
     ]
     extractable_photos = []
     for photo in private_photos:
@@ -188,7 +226,8 @@ def extract_images(
     if not extractable_photos:
         raise CrmApiError("该拜访记录没有可提取的图片")
 
-    folder_name = f"{_safe_name(terminal_name)}_{parsed['id'][:8]}"
+    folder_id = parsed["id"] if is_mop else parsed["id"][:8]
+    folder_name = f"{_safe_name(terminal_name)}_{folder_id}"
     output_dir = Path(output_root)
     if group_by_partner:
         output_dir /= _safe_name(partner_name)
@@ -199,7 +238,7 @@ def extract_images(
     for index, photo in enumerate(extractable_photos, start=1):
         photoid = photo.get("photoid") or ""
 
-        image_url = resolve_photo_url(photoid)
+        image_url = photo["download_url"] if is_mop else resolve_photo_url(photoid)
         temp_path = output_dir / f"_{index}.tmp"
         try:
             size, content_type = _download(image_url, temp_path)

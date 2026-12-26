@@ -840,7 +840,7 @@ def _load_saved_results() -> list[dict]:
         private_images = [
             item
             for item in data.get("images", [])
-            if str(item.get("photoid") or "").startswith("private")
+            if str(item.get("photoid") or "").startswith(("private", "mop/"))
         ]
         for index, item in enumerate(private_images, start=1):
             filename = item.get("filename", "")

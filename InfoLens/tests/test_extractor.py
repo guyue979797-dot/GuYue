@@ -30,6 +30,11 @@ WORK_CIRCLE_URL = (
 
 
 class ExtractorTests(unittest.TestCase):
+    def test_mop_link(self):
+        url = "https://mop-app.crb.cn/crm-external-access-web/#/crm-last-visit-detail?id=a%2Bb%3D"
+        self.assertEqual(parse_visit_url(url)["id"], "a+b=")
+        self.assertEqual(photoid_name_field("mop/1012910375/TCOS-crm2-prod/a.jpg"), "1012910375")
+
     def test_download_retries_connection_reset(self):
         class FakeResponse(io.BytesIO):
             headers = {"Content-Type": "image/jpeg"}
